@@ -574,7 +574,7 @@ def calibrar_intensidad(color_seleccionado, efecto_audio):
 def predecir_y_procesar_imagen(img, modo_tamaño, tamaño_manual):
     """Función central que toma una imagen y devuelve un diccionario con todos sus datos."""
     global modelo_final_entrenado, scaler_entrenado, label_encoder_entrenado, nombres_columnas_originales
-    UMBRAL_AREA_GRANDE = 20000
+    UMBRAL_AREA_GRANDE = 264000
 
     try:
         if modelo_final_entrenado is None: return "❌ Error: Entrena un modelo primero."

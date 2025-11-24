@@ -142,16 +142,43 @@ function loggearDatos(vectorFigura, efectoAudio)
 end
 
 function reproducirAudio(Estereo, fs)
-    % ... (Esta función no cambia) ...
+    % Esta función se encarga de la reproducción del audio de 5 canales,
+    % unificada con la lógica del script de prueba original.
+    
     try
-        deviceWriter = audioDeviceWriter('SampleRate', fs, 'SupportVariableSizeInput', true, 'ChannelMappingSource', 'Auto');
+        % Usamos los mismos parámetros que en tu script de prueba.
+        bufferSize = 512;
         frameSize = 512;
-        %befferSize = 512;
+
+        deviceWriter = audioDeviceWriter('SampleRate', fs, ...
+                                         'SupportVariableSizeInput', true, ...
+                                         'BufferSize', bufferSize, ...
+                                         'ChannelMappingSource', 'Auto');
+        
         numFrames = floor(size(Estereo, 1) / frameSize);
-        for i = 1:numFrames; deviceWriter(Estereo((i-1)*frameSize + (1:frameSize), :)); end
+        
+        fprintf('Iniciando reproducción de audio con frameSize=%d...\n', frameSize);
+        for i = 1:numFrames
+            frame = Estereo((i-1)*frameSize + (1:frameSize), :);
+            deviceWriter(frame);
+        end
+        
+        % Manejar las muestras sobrantes es una buena práctica, las mantenemos.
         remainingSamples = Estereo(numFrames*frameSize + 1:end, :);
-        if ~isempty(remainingSamples); deviceWriter(remainingSamples); end
+        if ~isempty(remainingSamples)
+            deviceWriter(remainingSamples);
+        end
+        
+        fprintf('Reproducción casi finalizada, esperando al buffer de audio...\n');
+        
+        % Pausa de seguridad para asegurar que el último buffer se reproduzca
         pause(0.2); 
+        
         release(deviceWriter);
-    catch ME; fprintf('ERROR DURANTE LA REPRODUCCIÓN DE AUDIO: %s\n', ME.message); end
+        fprintf('Dispositivo de audio liberado. Reproducción finalizada.\n');
+
+    catch ME
+        fprintf('ERROR DURANTE LA REPRODUCCIÓN DE AUDIO: %s\n', ME.message);
+        fprintf('Asegúrate de tener un dispositivo de audio de 5 canales configurado.\n');
+    end
 end
