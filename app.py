@@ -47,6 +47,7 @@ df_original, df_sin_outliers, umbral_iqr_g = None, None, 3.0
 scaler_entrenado, label_encoder_entrenado, sbs_entrenado, modelo_final_entrenado = None, None, None, None
 nombres_columnas_originales, indices_columnas_seleccionadas = None, None
 modelos_entrenados = {}
+UMBRAL_AREA_GRANDE = 264000  # Umbral por defecto, puede ser calibrado
 
 # --- Conexión con MATLAB ---
 print("Iniciando motor de MATLAB... puede tardar unos segundos.")
@@ -525,18 +526,77 @@ def predecir_y_reproducir_directo(img, efecto_audio, modo_tamaño, tamaño_manua
     resultado_matlab = enviar_a_matlab(datos_figura['vector_matlab'], efecto_audio)
     return datos_figura['texto_salida'] + resultado_matlab, gr.update(value="")
 
-def añadir_a_experimento(img, modo_tamaño, tamaño_manual, participante_nombre):
-    """MODO 2: Predice y añade la figura a la lista global, sin reproducir."""
+def añadir_a_experimento(img, modo_tamaño, tamaño_manual, participante_nombre, ruta_imagen_trial=""):
+    """MODO 2: Predice y añade la figura a la lista global, sin reproducir. Guarda en la BD."""
     global lista_experimento_global
-    resultado = predecir_y_procesar_imagen(img, modo_tamaño, tamaño_manual)
-    if isinstance(resultado, str): return resultado, gr.update()
-        
-    datos_figura = resultado
-    lista_experimento_global.append(datos_figura)
-    filename = guardar_en_csv(datos_figura, participante_nombre)
     
-    mensaje_salida = (f"📝 Figura {len(lista_experimento_global)} añadida para '{participante_nombre}' y guardada en '{filename}':\n"
+    print(f"\n{'='*60}")
+    print(f"🔄 Procesando imagen para '{participante_nombre}'...")
+    print(f"{'='*60}")
+    
+    # 1. PREDICCIÓN
+    resultado = predecir_y_procesar_imagen(img, modo_tamaño, tamaño_manual)
+    if isinstance(resultado, str): 
+        print(f"❌ Error en predicción: {resultado}")
+        return resultado, gr.update()
+    
+    datos_figura = resultado
+    datos_figura['ruta_imagen'] = ruta_imagen_trial
+    
+    # 2. AÑADIR A LA LISTA
+    lista_experimento_global.append(datos_figura)
+    print(f"✅ Figura añadida a la lista (Total: {len(lista_experimento_global)})")
+    
+    # 3. GUARDAR EN CSV
+    filename = guardar_en_csv(datos_figura, participante_nombre)
+    print(f"✅ Guardado en CSV: {filename}")
+    
+    mensaje_salida = (f"📝 Figura {len(lista_experimento_global)} añadida:\n"
                       f"{datos_figura['texto_salida']}")
+    
+    # 4. GUARDAR EN BASE DE DATOS
+    print(f"\n🔄 Guardando predicción en BD...")
+    
+    try:
+        import sys
+        import os
+        import datetime
+        desarrollo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'DESARROLLO')
+        if desarrollo_path not in sys.path:
+            sys.path.insert(0, desarrollo_path)
+        
+        from database_manager import DatabaseManager
+        
+        db = DatabaseManager()
+        
+        if db.conn:
+            # Preparar datos para la BD
+            datos_bd = {
+                'ParticipanteID': participante_nombre,
+                'FiguraRespondida': datos_figura['shape'],
+                'ColorRespondido': datos_figura['color'],
+                'TamañoRespondido': datos_figura['tamaño'],
+                'AreaPixeles': datos_figura.get('area', 0),
+                'Timestamp': datetime.datetime.now()
+            }
+            
+            exito = db.add_prediction_only(datos_bd)
+            
+            if exito:
+                mensaje_salida += f"\n✅ Predicción guardada en BD"
+            else:
+                mensaje_salida += f"\n⚠️ Error al guardar en BD"
+            
+            db.close()
+        else:
+            mensaje_salida += f"\n⚠️ No hay conexión a BD"
+            print("⚠️ No hay conexión a la base de datos")
+            
+    except Exception as e:
+        mensaje_salida += f"\n⚠️ Error BD: {str(e)[:50]}"
+        print(f"⚠️ Error al guardar en BD: {e}")
+    
+    print(f"{'='*60}\n")
     return mensaje_salida, gr.update(value=filename)
 
 def reproducir_siguiente_experimento(efecto_audio):
@@ -571,10 +631,95 @@ def calibrar_intensidad(color_seleccionado, efecto_audio):
     enviar_a_matlab(vector_calibracion, efecto_audio)
     return f"Enviando sonido de calibración para '{color_seleccionado}' con efecto '{efecto_audio}'..."
 
+# --- VARIABLES GLOBALES PARA CALIBRACIÓN DE TAMAÑO (SIMPLIFICADO) ---
+areas_calibracion_referencia = []
+
+def calibrar_con_referencia(img):
+    """
+    Calibración SIMPLIFICADA: Solo usa la imagen de referencia del recuadro PEQUEÑO.
+    Todo lo que tenga área MAYOR que esta referencia será GRANDE.
+    Todo lo que tenga área MENOR será PEQUEÑO.
+    """
+    global areas_calibracion_referencia
+    
+    try:
+        if img is None:
+            return "❌ Error: No se ha cargado ninguna imagen."
+        
+        # Guardar imagen temporal
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
+            cv2.imwrite(tmp.name, cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+        
+        # Extraer características
+        feats = extraer_caracteristicas(tmp.name, pred=True)
+        os.remove(tmp.name)
+        
+        if not feats:
+            return "⚠️ No se detectaron figuras en la imagen. Intenta con otra imagen."
+        
+        f_dict = feats[0]
+        area = f_dict.get('Area', 0)
+        
+        if area == 0:
+            return "⚠️ No se pudo calcular el área. Intenta con otra imagen."
+        
+        # Guardar el área
+        areas_calibracion_referencia.append(area)
+        n_muestras = len(areas_calibracion_referencia)
+        promedio = np.mean(areas_calibracion_referencia)
+        
+        mensaje = f"✅ Muestra {n_muestras}/3 de REFERENCIA guardada.\n"
+        mensaje += f"Área detectada: {area:.0f} px\n"
+        
+        if n_muestras >= 3:
+            mensaje += f"\n📊 Promedio de {n_muestras} muestras: {promedio:.0f} px\n"
+            mensaje += f"\n💡 Listo para calcular umbral"
+        else:
+            mensaje += f"\n⏳ Faltan {3 - n_muestras} muestras más"
+        
+        return mensaje
+        
+    except Exception as e:
+        return f"❌ Error al procesar imagen: {e}"
+
+def aplicar_umbral_referencia():
+    """
+    Establece el umbral basado SOLO en la referencia PEQUEÑA.
+    El umbral será el área promedio de la referencia.
+    """
+    global areas_calibracion_referencia, UMBRAL_AREA_GRANDE
+    
+    if len(areas_calibracion_referencia) < 3:
+        return "⚠️ Necesitas al menos 3 muestras de la imagen de referencia."
+    
+    promedio_referencia = np.mean(areas_calibracion_referencia)
+    
+    # El umbral es el área de la referencia
+    # Todo lo MAYOR que esto será GRANDE
+    # Todo lo MENOR será PEQUEÑO
+    UMBRAL_AREA_GRANDE = promedio_referencia
+    
+    mensaje = f"✅ Calibración completada!\n\n"
+    mensaje += f"📊 Área promedio de referencia (PEQUEÑO): {promedio_referencia:.0f} px\n"
+    mensaje += f"   ({len(areas_calibracion_referencia)} muestras)\n\n"
+    mensaje += f"🎯 Nuevo umbral establecido: {UMBRAL_AREA_GRANDE:.0f} px\n"
+    mensaje += f"   (Anterior: 264000 px)\n\n"
+    mensaje += f"📏 Clasificación:\n"
+    mensaje += f"   • Área > {UMBRAL_AREA_GRANDE:.0f} px → GRANDE\n"
+    mensaje += f"   • Área ≤ {UMBRAL_AREA_GRANDE:.0f} px → PEQUEÑO\n\n"
+    mensaje += f"✅ Las predicciones futuras usarán este umbral."
+    
+    return mensaje
+
+def limpiar_calibracion():
+    """Limpia las muestras de calibración guardadas."""
+    global areas_calibracion_referencia
+    areas_calibracion_referencia = []
+    return "🗑️ Calibración limpiada. Puedes empezar de nuevo."
+
 def predecir_y_procesar_imagen(img, modo_tamaño, tamaño_manual):
     """Función central que toma una imagen y devuelve un diccionario con todos sus datos."""
-    global modelo_final_entrenado, scaler_entrenado, label_encoder_entrenado, nombres_columnas_originales
-    UMBRAL_AREA_GRANDE = 264000
+    global modelo_final_entrenado, scaler_entrenado, label_encoder_entrenado, nombres_columnas_originales, UMBRAL_AREA_GRANDE
 
     try:
         if modelo_final_entrenado is None: return "❌ Error: Entrena un modelo primero."
@@ -642,6 +787,36 @@ def limpiar_experimento():
     global lista_experimento_global, indice_experimento_global
     lista_experimento_global = []; indice_experimento_global = 0
     return "Lista del experimento limpiada.", gr.update(value="")
+
+def cargar_participantes():
+    """Carga la lista de participantes desde la BD"""
+    try:
+        import sys
+        import os
+        desarrollo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'DESARROLLO')
+        if desarrollo_path not in sys.path:
+            sys.path.insert(0, desarrollo_path)
+        
+        from database_manager import DatabaseManager
+        
+        db = DatabaseManager()
+        
+        if db.conn:
+            participantes = db.get_all_participants()
+            db.close()
+            
+            if participantes:
+                # Retornar lista de IDs
+                ids = [p[0] for p in participantes]
+                return gr.update(choices=ids)
+            else:
+                return gr.update(choices=["Usuario_01"])
+        else:
+            return gr.update(choices=["Usuario_01"])
+            
+    except Exception as e:
+        print(f"⚠️ Error al cargar participantes: {e}")
+        return gr.update(choices=["Usuario_01"])
 
 def guardar_en_csv(datos_figura, nombre_participante):
     # ... (sin cambios)
@@ -1510,14 +1685,42 @@ with gr.Blocks(theme=gr.themes.Soft(), css=".gr-button {font-weight: bold !impor
             modo_tamaño_selector.change(cambiar_visibilidad_tamaño, modo_tamaño_selector, tamaño_manual_selector)
 
         # --- NUEVA PESTAÑA DE CALIBRACIÓN ---
-        with gr.TabItem("6. Calibración de Intensidad"):
-            gr.Markdown("## Prueba de Intensidades (Volumen)")
+        with gr.TabItem("6. Calibración"):
+            gr.Markdown("## 🔊 Calibración de Intensidad (Volumen)")
             gr.Markdown("Usa estos botones para familiarizarte con los niveles de intensidad asociados a cada color. El sonido se reproducirá en todos los altavoces a la vez durante 4 segundos.")
             calibracion_status = gr.Textbox(label="Estado", interactive=False)
             with gr.Row():
                 cal_rojo_btn = gr.Button("🟥 Probar Rojo (Fuerte)", variant="stop")
                 cal_verde_btn = gr.Button("🟩 Probar Verde (Medio)", variant="primary")
                 cal_azul_btn = gr.Button("🟦 Probar Azul (Suave)", variant="secondary")
+            
+            gr.Markdown("---")
+            gr.Markdown("## 📏 Calibración de Tamaño (SIMPLIFICADO)")
+            gr.Markdown("""
+            **Instrucciones Simples:**
+            1. Usa la imagen `referencia_PEQUEÑO_calibracion.png` (en DESARROLLO/)
+            2. Esta imagen coincide EXACTAMENTE con el recuadro interno del canvas
+            3. Sube esta imagen **3 veces**
+            4. Haz clic en "Aplicar Umbral"
+            
+            **Resultado:**
+            - Todo lo que tenga área **MAYOR** que la referencia → **GRANDE**
+            - Todo lo que tenga área **MENOR** que la referencia → **PEQUEÑO**
+            
+            **Ventaja:** Los usuarios saben exactamente qué es PEQUEÑO (dentro del recuadro) y qué es GRANDE (fuera del recuadro).
+            """)
+            
+            with gr.Row():
+                with gr.Column(scale=1):
+                    img_calibracion = gr.Image(type="numpy", label="Imagen de Referencia (recuadro PEQUEÑO)", sources=['upload', 'webcam', 'clipboard'])
+                    
+                    with gr.Row():
+                        btn_calibrar_tamaño = gr.Button("📸 Añadir Muestra de Referencia", variant="primary")
+                        btn_calcular_umbral = gr.Button("🎯 Aplicar Umbral", variant="secondary")
+                        btn_limpiar_cal = gr.Button("🗑️ Limpiar", variant="stop")
+                
+                with gr.Column(scale=1):
+                    calibracion_tamaño_status = gr.Textbox(label="Estado de Calibración", lines=15, interactive=False)
         
         with gr.TabItem("7. Predicción y Experimento"):
             gr.Markdown("### Modo de Operación")
@@ -1536,7 +1739,9 @@ with gr.Blocks(theme=gr.themes.Soft(), css=".gr-button {font-weight: bold !impor
                     exp_container = gr.Column(visible=False)
                     with exp_container:
                         gr.Markdown("#### 🧪 Control del Experimento")
-                        participante_nombre = gr.Textbox(label="Nombre o ID del Participante", value="participante_01")
+                        with gr.Row():
+                            participante_nombre = gr.Dropdown(label="Seleccionar Participante", choices=[], allow_custom_value=True, value="Usuario_01")
+                            refresh_participantes_btn = gr.Button("🔄", size="sm")
                         iniciar_exp_btn = gr.Button("Iniciar Prueba (Aleatorizar Lista)", variant="secondary")
                         siguiente_exp_btn = gr.Button("Reproducir Siguiente Figura", variant="primary", interactive=False)
                         limpiar_exp_btn = gr.Button("Limpiar Lista del Experimento", variant="stop")
@@ -1723,11 +1928,28 @@ with gr.Blocks(theme=gr.themes.Soft(), css=".gr-button {font-weight: bold !impor
     cal_verde_btn.click(lambda e: calibrar_intensidad("Verde", e), inputs=[efecto_audio_selector], outputs=[calibracion_status])
     cal_azul_btn.click(lambda e: calibrar_intensidad("Azul", e), inputs=[efecto_audio_selector], outputs=[calibracion_status])
     
+    # Conexiones para calibración de tamaño (SIMPLIFICADO)
+    btn_calibrar_tamaño.click(
+        fn=calibrar_con_referencia,
+        inputs=[img_calibracion],
+        outputs=[calibracion_tamaño_status]
+    )
+    btn_calcular_umbral.click(
+        fn=aplicar_umbral_referencia,
+        inputs=None,
+        outputs=[calibracion_tamaño_status]
+    )
+    btn_limpiar_cal.click(
+        fn=limpiar_calibracion,
+        inputs=None,
+        outputs=[calibracion_tamaño_status]
+    )
+    
     # Conexión para el botón principal que cambia su función según el modo
     main_action_btn.click(
         fn=lambda modo, img, e, mt, tm, p: 
             predecir_y_reproducir_directo(img, e, mt, tm) if modo == "Directo (Predecir y Reproducir)" 
-            else añadir_a_experimento(img, mt, tm, p),
+            else añadir_a_experimento(img, mt, tm, p, ""),
         inputs=[modo_operacion_selector, img_in, efecto_audio_selector, modo_tamaño_selector, tamaño_manual_selector, participante_nombre],
         outputs=[pred_out, csv_output_filename]
     ).then(
@@ -1756,6 +1978,20 @@ with gr.Blocks(theme=gr.themes.Soft(), css=".gr-button {font-weight: bold !impor
         fn=limpiar_experimento,
         inputs=None,
         outputs=[pred_out, csv_output_filename]
+    )
+    
+    # Conexión para refrescar lista de participantes
+    refresh_participantes_btn.click(
+        fn=cargar_participantes,
+        inputs=None,
+        outputs=[participante_nombre]
+    )
+    
+    # Cargar participantes al inicio
+    demo.load(
+        fn=cargar_participantes,
+        inputs=None,
+        outputs=[participante_nombre]
     )
 # --- Lanzamiento de la App ---
 if __name__ == "__main__":
